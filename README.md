@@ -24,6 +24,11 @@ physical reset button all work without WiFi or Home Assistant, and the device
 does not reboot when WiFi / Home Assistant is unavailable. While WiFi is down
 the periodic status blink is amber instead of green.
 
+### 🧪 Unit tests (detection logic, runs on your computer)
+```bash
+c++ -std=c++17 -Wall -Wextra -I prd test/sensor_processor_test.cpp -o /tmp/sensor_processor_test && /tmp/sensor_processor_test
+```
+
 ### ✅ Build & flash
 ```bash
 ./build.py prd/gas_sensor.yaml --device-id 0

@@ -33,6 +33,7 @@ esphome:
             get_processor()->setCooldownTimeMs(static_cast<unsigned long>(id(gas_cooldown_seconds).state * 1000.0f));
             get_processor()->setFaultVolts(id(gas_fault_trip_volts).state);
             get_processor()->setFaultClearVolts(id(gas_fault_clear_volts).state);
+            get_processor()->setWarmupAlarmThreshold(id(gas_warmup_threshold).state);
 
 esp32:
   board: esp32-c3-devkitm-1
@@ -74,6 +75,16 @@ sensor:
       - sliding_window_moving_average:
           window_size: 5
           send_every: 5
+    # Every new averaged reading (~1/s) is fed to the processor, so the
+    # processor can tell when the ADC stops delivering (stale detection).
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(self_test_done);'
+            then:
+              - lambda: 'get_processor()->update(x, millis());'
+              - script.execute: apply_state
 
   # Diagnostics
   - platform: uptime
@@ -87,19 +98,11 @@ sensor:
 
 # 3. Sensor State - Exposed to HA
 text_sensor:
+  # Published by the apply_state script whenever the state changes
   - platform: template
     name: "Gas Sensor State"
     id: sensor_state
-    update_interval: 1s
-    lambda: |-
-      switch (get_processor()->getState()) {
-        case WARMUP: return std::string("Warmup");
-        case NORMAL: return std::string("Normal");
-        case ALARM: return std::string("Alarm");
-        case COOLDOWN: return std::string("Cooldown");
-        case ERROR: return std::string("Error");
-      }
-      return std::string("Unknown");
+    update_interval: never
 
 # Threshold slider (Home Assistant)
 number:
@@ -107,7 +110,7 @@ number:
     name: "Gas Absolute Threshold"
     id: gas_threshold
     min_value: 0.0
-    max_value: 3.3
+    max_value: 2.5  # ESP32-C3 ADC is only accurate up to ~2.5 V
     unit_of_measurement: "V"
     step: 0.01
     initial_value: 1.5
@@ -121,7 +124,7 @@ number:
     name: "Gas Relative Threshold"
     id: gas_rel_threshold
     min_value: 0.0
-    max_value: 3.3
+    max_value: 2.5
     unit_of_measurement: "V"
     step: 0.01
     initial_value: 0.3
@@ -130,6 +133,22 @@ number:
     on_value:
       then:
         - lambda: "get_processor()->setRelativeThreshold(x);"
+
+  # During warmup only a reading above this alarms (a leak present at power-on
+  # must not be ignored, but normal cold-sensor drift should not alarm)
+  - platform: template
+    name: "Gas warmup alarm threshold"
+    id: gas_warmup_threshold
+    min_value: 0.5
+    max_value: 2.5
+    unit_of_measurement: "V"
+    step: 0.01
+    initial_value: 2.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: "get_processor()->setWarmupAlarmThreshold(x);"
 
   - platform: template
     name: "Gas reading count"
@@ -217,6 +236,75 @@ switch:
     internal: true # Hides from Home Assistant
 
 script:
+  # Drives buzzer / LED / state entity whenever the processor state changes
+  - id: apply_state
+    mode: queued
+    then:
+      - lambda: |-
+          SensorState current_state = get_processor()->getState();
+
+          static SensorState previous_state = ERROR;
+          static bool first_run = true;
+
+          if (current_state == previous_state && !first_run) {
+            return;
+          }
+          first_run = false;
+          previous_state = current_state;
+          id(sensor_state).publish_state(sensorStateStr(current_state));
+
+          if (current_state == ALARM) {
+            id(error_beep_loop).stop();
+            id(alarm_beep_loop).execute();
+            auto call = id(status_led).turn_on();
+            call.set_effect("Alarm Flash");
+            call.perform();
+
+          } else if (current_state == WARMUP) {
+            id(error_beep_loop).stop();
+            id(alarm_beep_loop).stop();
+            id(buzzer).turn_off();
+            auto call = id(status_led).turn_on();
+            call.set_rgb(1.0, 0.5, 0.0); // Orange
+            call.set_brightness(1.0);
+            call.set_transition_length(1000);
+            call.set_effect("Breathe");
+            call.perform();
+
+          } else if (current_state == ERROR) {
+            id(alarm_beep_loop).stop();
+            id(buzzer).turn_off();
+            id(error_beep_loop).execute();
+            auto call = id(status_led).turn_on();
+            call.set_rgb(1.0, 0.0, 0.0);
+            call.set_brightness(1.0);
+            call.set_transition_length(0);
+            call.set_effect("Fault Signal");
+            call.perform();
+
+          } else if (current_state == COOLDOWN) {
+            id(error_beep_loop).stop();
+            id(alarm_beep_loop).stop();
+            id(buzzer).turn_off();
+            auto call = id(status_led).turn_on();
+            call.set_rgb(0.0, 0.0, 1.0); // Blue
+            call.set_brightness(1.0);
+            call.set_transition_length(1000);
+            call.set_effect("Breathe");
+            call.perform();
+
+          } else { // NORMAL
+            id(error_beep_loop).stop();
+            id(alarm_beep_loop).stop();
+            id(buzzer).turn_off();
+            auto call = id(status_led).turn_on();
+            call.set_rgb(0.0, 1.0, 0.0);
+            call.set_brightness(0.1);
+            call.set_transition_length(0);
+            call.set_effect("Status Pulse");
+            call.perform();
+          }
+
   - id: alarm_beep_loop
     mode: restart
     then:
@@ -316,7 +404,7 @@ binary_sensor:
     id: gas_sensor_fault
     device_class: problem
     lambda: |-
-      return get_processor()->getState() == ERROR;
+      return get_processor()->isSensorFault();
 
 
 # 🌈 NeoPixel (Internal only)
@@ -411,6 +499,8 @@ light:
 
 
 # 🚨 Primary Engine Logic
+# Readings are processed in the gas_sensor on_value handler; this interval
+# detects a stalled ADC, finishes warmup and logs.
 interval:
   - interval: 1s
     then:
@@ -418,76 +508,13 @@ interval:
           condition:
             lambda: 'return id(self_test_done);'
           then:
-            - lambda: |-
-                get_processor()->update(id(gas_sensor).state, millis());
-            
+            - lambda: 'get_processor()->tick(millis());'
+            - script.execute: apply_state
             - logger.log:
                 tag: gasSensorProcessor
-                format: "state=%s reading=%.3f relativeReading=%.3f"
+                format: "state=%s reading=%.3f relativeReading=%.3f fault=%d"
                 args:
                   - "sensorStateStr(get_processor()->getState())"
                   - "id(gas_sensor).state"
                   - "get_processor()->getRelativeReading()"
-            
-            - lambda: |-
-                SensorState current_state = get_processor()->getState();
-                
-                static SensorState previous_state = ERROR;
-                static bool first_run = true;
-
-                if (current_state != previous_state || first_run) {
-                  first_run = false;
-                  previous_state = current_state;
-
-                  if (current_state == ALARM) {
-                    id(error_beep_loop).stop();
-                    id(alarm_beep_loop).execute();
-                    auto call = id(status_led).turn_on();
-                    call.set_effect("Alarm Flash");
-                    call.perform();
-                    
-                  } else if (current_state == WARMUP) {
-                    id(error_beep_loop).stop();
-                    id(alarm_beep_loop).stop();
-                    id(buzzer).turn_off();
-                    auto call = id(status_led).turn_on();
-                    call.set_rgb(1.0, 0.5, 0.0); // Orange
-                    call.set_brightness(1.0);
-                    call.set_transition_length(1000); 
-                    call.set_effect("Breathe");       
-                    call.perform();
-                    
-                  } else if (current_state == ERROR) {
-                    id(alarm_beep_loop).stop();
-                    id(buzzer).turn_off();
-                    id(error_beep_loop).execute();
-                    auto call = id(status_led).turn_on();
-                    call.set_rgb(1.0, 0.0, 0.0);
-                    call.set_brightness(1.0);
-                    call.set_transition_length(0);
-                    call.set_effect("Fault Signal");
-                    call.perform();
-
-                  } else if (current_state == COOLDOWN) {
-                    id(error_beep_loop).stop();
-                    id(alarm_beep_loop).stop();
-                    id(buzzer).turn_off();
-                    auto call = id(status_led).turn_on();
-                    call.set_rgb(0.0, 0.0, 1.0); // Blue
-                    call.set_brightness(1.0);
-                    call.set_transition_length(1000); 
-                    call.set_effect("Breathe");       
-                    call.perform();
-                    
-                  } else { // NORMAL
-                    id(error_beep_loop).stop();
-                    id(alarm_beep_loop).stop();
-                    id(buzzer).turn_off();
-                    auto call = id(status_led).turn_on();
-                    call.set_rgb(0.0, 1.0, 0.0);
-                    call.set_brightness(0.1);
-                    call.set_transition_length(0);
-                    call.set_effect("Status Pulse");
-                    call.perform();
-                  }
-                }
+                  - "get_processor()->isSensorFault()"
