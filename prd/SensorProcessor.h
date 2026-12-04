@@ -1,7 +1,7 @@
 #pragma once
 #include <cmath>
+#include <deque>
 #include <string>
-#include <vector>
 
 enum SensorState {
   WARMUP,
@@ -31,7 +31,8 @@ inline const char *sensorStateStr(SensorState s) {
 class SensorProcessor {
 private:
   double readingSum;
-  std::vector<double> readings;
+  // Rolling window of recent readings (deque: O(1) pop from the front)
+  std::deque<double> readings;
   int numberOfReadings;
   unsigned long warmupTime;
   unsigned long cooldownTime;
@@ -105,7 +106,7 @@ public:
     }
     numberOfReadings = value;
     while (readings.size() > static_cast<size_t>(numberOfReadings)) {
-      readings.erase(readings.begin());
+      readings.pop_front();
     }
   }
 
@@ -150,8 +151,8 @@ public:
     }
 
     readings.push_back(reading);
-    if (readings.size() > numberOfReadings) {
-      readings.erase(readings.begin());
+    while (readings.size() > static_cast<size_t>(numberOfReadings)) {
+      readings.pop_front();
     }
 
     relativeReading = reading - readings.front();

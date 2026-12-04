@@ -39,13 +39,18 @@ esp32:
   framework:
     type: esp-idf
 
+# The alarm must keep running with no WiFi and no Home Assistant.
+# ESPHome defaults to rebooting after 15 min without WiFi / an API client;
+# every reboot restarts the sensor warmup (no gas detection), so disable it.
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  reboot_timeout: 0s
 
 logger:
 
 api:
+  reboot_timeout: 0s
 
 ota:
   - platform: esphome
@@ -69,6 +74,16 @@ sensor:
       - sliding_window_moving_average:
           window_size: 5
           send_every: 5
+
+  # Diagnostics
+  - platform: uptime
+    name: "Uptime"
+    entity_category: diagnostic
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+    entity_category: diagnostic
 
 # 3. Sensor State - Exposed to HA
 text_sensor:
@@ -239,6 +254,10 @@ button:
         - script.stop: alarm_beep_loop
         - lambda: 'get_processor()->resetAlarm(millis());'
 
+  - platform: restart
+    name: "Restart"
+    entity_category: diagnostic
+
 # 🔘 Physical reset button
 binary_sensor:
   - platform: gpio
@@ -279,6 +298,10 @@ binary_sensor:
               - delay: 35ms
               - switch.turn_off: buzzer
               - logger.log: "Alarm reset via long press"
+  - platform: status
+    name: "Status"
+    entity_category: diagnostic
+
   # --- Native Home Assistant Gas Alarm ---
   - platform: template
     name: "Gas Leak Detected"
@@ -301,7 +324,7 @@ light:
   - platform: esp32_rmt_led_strip
     pin: GPIO5
     num_leds: 1
-    rgb_order: GRB
+    channel_colors: GRB
     chipset: ws2812
     name: "Status LED"
     id: status_led
@@ -327,10 +350,19 @@ light:
             constexpr uint32_t k_blink_ms = 150;
             constexpr uint32_t k_period_ms = k_hold_ms + k_blink_ms;
             const uint32_t t = (millis() - cycle_start_ms) % k_period_ms;
-            const float br = (t < k_hold_ms) ? 0.10f : 0.20f;
+            const bool blink = t >= k_hold_ms;
+            const float br = blink ? 0.20f : 0.10f;
+            // Periodic blink turns amber while WiFi is down, so it is visible
+            // that Home Assistant alerts are not being delivered. Local alarm
+            // (buzzer + LED) keeps working regardless.
+            const bool online = wifi::global_wifi_component->is_connected();
             auto call = id(status_led).turn_on();
             call.set_transition_length(0);
-            call.set_rgb(0.0f, 1.0f, 0.0f);
+            if (blink && !online) {
+              call.set_rgb(1.0f, 0.5f, 0.0f);
+            } else {
+              call.set_rgb(0.0f, 1.0f, 0.0f);
+            }
             call.set_brightness(br);
             call.set_publish(false);
             call.set_save(false);

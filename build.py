@@ -9,7 +9,7 @@ import shutil
 # --- Modified Constants ---
 VENV_DIRNAME = ".venv"
 REQUIRED_PYTHON = "python3.12"
-ESPHOME_VERSION = "2026.1.2"
+ESPHOME_VERSION = "2026.11.2"
 # --------------------------
 
 def find_project_root(start: Path) -> Path:
@@ -47,6 +47,19 @@ def ensure_venv(project_root: Path, reinstall: bool = False):
             check=True
         )
         # Modified to use explicit version pinning
+        subprocess.run(
+            [str(venv_python), "-m", "pip", "install", f"esphome=={ESPHOME_VERSION}"],
+            check=True
+        )
+
+    # Existing venv: make sure it has the pinned ESPHome version
+    result = subprocess.run(
+        [str(venv_python), "-m", "esphome", "version"],
+        capture_output=True,
+        text=True,
+    )
+    if ESPHOME_VERSION not in result.stdout:
+        print(f"Installing ESPHome {ESPHOME_VERSION} into existing venv...")
         subprocess.run(
             [str(venv_python), "-m", "pip", "install", f"esphome=={ESPHOME_VERSION}"],
             check=True

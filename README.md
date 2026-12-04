@@ -15,12 +15,23 @@ This is a kitchen gas sensor using ESPHome. It detects gas leaks using an MQ-6 s
 
 ## 🚀 Setup & Build
 
-ESPHome version used: 2026.1.5
+ESPHome version used: 2026.11.2
 Python version used: 3.12.10
 
-### ✅ Run
+### 📴 Offline operation
+The alarm runs entirely on the device. Gas detection, buzzer, LED and the
+physical reset button all work without WiFi or Home Assistant, and the device
+does not reboot when WiFi / Home Assistant is unavailable. While WiFi is down
+the periodic status blink is amber instead of green.
+
+### ✅ Build & flash
 ```bash
-python -m esphome -s device_id 0 run gas_sensor.yaml
+./build.py prd/gas_sensor.yaml --device-id 0
+```
+
+### ✅ Run (manual)
+```bash
+python -m esphome -s device_id 0 run prd/gas_sensor.yaml
 ```
 
 
